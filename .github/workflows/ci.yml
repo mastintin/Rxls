@@ -1,0 +1,181 @@
+name: Build & Test Windows 32/64-bit
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Windows ${{ matrix.arch }} (${{ matrix.target }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            bits: "32"
+            vcvars: vcvars32.bat
+            hb_comp: msvc
+            target: i686-pc-windows-msvc
+            dll_name: rxls32.dll
+            standalone_dll: rxls32_standalone.dll
+            lib_name: rxls32.dll.lib
+            demo_stem: rxls_demo32
+            demo_exe: rxls_demo32.exe
+          - arch: x64
+            bits: "64"
+            vcvars: vcvars64.bat
+            hb_comp: msvc64
+            target: x86_64-pc-windows-msvc
+            dll_name: rxls64.dll
+            standalone_dll: rxls64_standalone.dll
+            lib_name: rxls64.dll.lib
+            demo_stem: rxls_demo64
+            demo_exe: rxls_demo64.exe
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release DLL - dynamic CRT (${{ matrix.arch }})
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Build standalone release DLL - static CRT for BCC (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --release --target ${{ matrix.target }} --target-dir target-standalone
+
+      - name: Verify undecorated DLL exports and standalone zero-VCRUNTIME dependency
+        shell: pwsh
+        run: |
+          $dll = "target\${{ matrix.target }}\release\rxls.dll"
+          $standaloneDll = "target-standalone\${{ matrix.target }}\release\rxls.dll"
+          if (-not (Test-Path $dll)) { throw "DLL not found: $dll" }
+          if (-not (Test-Path $standaloneDll)) { throw "Standalone DLL not found: $standaloneDll" }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -match "Hostx64\\x64" } | Select-Object -First 1 -ExpandProperty FullName
+          $exports = & $dumpbin /EXPORTS $dll
+          $exports | Out-Host
+          foreach ($sym in @(
+            "rxls_version",
+            "rxls_last_error",
+            "rxls_wb_create",
+            "rxls_wb_save",
+            "rxls_fmt_create",
+            "rxls_ws_write_string",
+            "rxls_ws_write_number",
+            "rxls_rd_open",
+            "rxls_import_to_sqlite",
+            "rxls_export_sqlite_to_xlsx",
+            "rxls_import_to_dbf",
+            "rxls_export_dbf_to_xlsx"
+          )) {
+            if (-not ($exports -match "\b$sym\b")) {
+              throw "Missing expected undecorated export: $sym"
+            }
+          }
+          $deps = (& $dumpbin /DEPENDENTS $standaloneDll) -join "`n"
+          Write-Host "Standalone DLL dependencies:`n$deps"
+          if ($deps -match "VCRUNTIME" -or $deps -match "api-ms-win-crt") {
+            throw "Standalone DLL unexpectedly depends on external VC++ runtime!"
+          }
+
+      - name: Run Rust unit and integration tests (${{ matrix.arch }})
+        run: cargo test --target ${{ matrix.target }} -- --nocapture
+
+      - name: Build & Run Harbour Demo EXE (${{ matrix.demo_exe }})
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; "User-Agent" = "Rxls-CI" }
+          $contents = Invoke-RestMethod -Uri "https://api.github.com/repos/FiveTechSoft/harbour_and_xharbour_builds/contents" -Headers $headers
+          $pattern = "^harbour_msvc.*_${{ matrix.bits }}_.*\.zip$"
+          $asset = $contents | Where-Object { $_.name -match $pattern } | Sort-Object name -Descending | Select-Object -First 1
+          if (-not $asset) { throw "Could not find FiveTechSoft Harbour MSVC ${{ matrix.bits }}-bit zip" }
+
+          Write-Host "Downloading Harbour compiler: $($asset.name)"
+          Invoke-WebRequest -Uri $asset.download_url -OutFile "harbour.zip"
+          7z x harbour.zip -ohb_sdk -y | Out-Null
+
+          $hbmk2 = Get-ChildItem -Path "$PWD\hb_sdk" -Recurse -Filter "hbmk2.exe" | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $hbmk2) { throw "hbmk2.exe not found inside $($asset.name)" }
+          $hbBin = Split-Path -Parent $hbmk2
+          Write-Host "Found hbmk2 at: $hbmk2"
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\${{ matrix.vcvars }}"
+
+          $demoDir = Join-Path $PWD "examples\harbour_demo"
+          Copy-Item "target\${{ matrix.target }}\release\rxls.dll" "$demoDir\${{ matrix.dll_name }}" -Force
+
+          $batPath = Join-Path $demoDir "build_demo.bat"
+          @(
+            "@echo off",
+            "call `"$vcvars`"",
+            "if errorlevel 1 exit /b 1",
+            "set `"PATH=$hbBin;%PATH%`"",
+            "cd /d `"$demoDir`"",
+            "`"$hbmk2`" demo_rxls.hbp -comp=${{ matrix.hb_comp }} -o${{ matrix.demo_stem }}"
+          ) | Set-Content -Encoding ascii $batPath
+
+          cmd.exe /c "`"$batPath`""
+          if ($LASTEXITCODE -ne 0) { throw "hbmk2 compilation failed with code $LASTEXITCODE" }
+          Remove-Item $batPath -ErrorAction SilentlyContinue
+
+          Push-Location $demoDir
+          try {
+            & ".\${{ matrix.demo_exe }}" "sample_output"
+            if ($LASTEXITCODE -ne 0) { throw "${{ matrix.demo_exe }} failed with exit code $LASTEXITCODE" }
+
+            foreach ($expected in @(
+              "sample_output/informe_facturas.xlsx",
+              "sample_output/facturas_importadas.dbf",
+              "sample_output/facturas_importadas.fpt",
+              "sample_output/desde_alias_harbour.xlsx",
+              "sample_output/desde_dbf_directo.xlsx",
+              "sample_output/facturas.sqlite",
+              "sample_output/desde_sqlite_query.xlsx"
+            )) {
+              if (-not (Test-Path $expected)) {
+                throw "Expected output file not generated: $expected"
+              }
+            }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Stage build artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "artifacts/${{ matrix.arch }}/samples" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/rxls.dll" "artifacts/${{ matrix.arch }}/${{ matrix.dll_name }}"
+          Copy-Item "target-standalone/${{ matrix.target }}/release/rxls.dll" "artifacts/${{ matrix.arch }}/${{ matrix.standalone_dll }}"
+          if (Test-Path "target/${{ matrix.target }}/release/rxls.dll.lib") {
+            Copy-Item "target/${{ matrix.target }}/release/rxls.dll.lib" "artifacts/${{ matrix.arch }}/${{ matrix.lib_name }}"
+          }
+          Copy-Item "examples/harbour_demo/${{ matrix.demo_exe }}" "artifacts/${{ matrix.arch }}/"
+          Copy-Item "examples/harbour_demo/sample_output/*" "artifacts/${{ matrix.arch }}/samples/"
+          Copy-Item "include/*" "artifacts/${{ matrix.arch }}/"
+
+      - name: Upload ${{ matrix.arch }} DLL, Harbour Demo & Samples
+        uses: actions/upload-artifact@v4
+        with:
+          name: rxls-win-${{ matrix.arch }}
+          path: artifacts/${{ matrix.arch }}

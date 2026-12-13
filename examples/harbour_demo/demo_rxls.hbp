@@ -1,0 +1,15 @@
+-n
+-w1
+-es2
+-gtcgi
+-I../../include
+
+# MSVC 32/64-bit (compatible con builds dinámicos de FiveTechSoft)
+{msvc|msvc64}-cflag=-MD
+{msvc|msvc64}-ldflag=/NODEFAULTLIB:libcmt
+{msvc|msvc64}-ldflag=msvcrt.lib
+{msvc|msvc64}-ldflag=ucrt.lib
+{msvc|msvc64}-ldflag=vcruntime.lib
+
+demo_rxls.prg
+../../fivewin/rxls.prg
