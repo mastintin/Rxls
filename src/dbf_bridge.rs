@@ -144,6 +144,7 @@ fn infer_dbf_field(name: String, col_idx: usize, rows: &[Vec<CellVal>]) -> DbfFi
         max_str_bytes = max_str_bytes.max(text.len());
 
         match cell {
+            CellVal::Empty => {}
             CellVal::Bool(_) => {
                 all_date = false;
                 all_num = false;
